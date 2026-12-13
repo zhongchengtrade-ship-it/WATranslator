@@ -1,0 +1,48 @@
+name: build
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Theos
+        run: |
+          set -e
+          export GIT_CLONE_PROTECTION_ACTIVE=false
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          mkdir -p "$HOME/theos/sdks"
+          curl -fsSL -o /tmp/sdks.zip https://github.com/theos/sdks/archive/refs/heads/master.zip
+          unzip -qo /tmp/sdks.zip -d /tmp/sdks
+          cp -R /tmp/sdks/sdks-master/iPhoneOS*.sdk "$HOME/theos/sdks/" || true
+          ls "$HOME/theos/sdks"
+
+      - name: Build
+        run: |
+          set -o pipefail
+          export THEOS="$HOME/theos"
+          export PATH="$THEOS/bin:$PATH"
+          make clean || true
+          make FINALPACKAGE=1 2>&1 | tee build.log
+
+      - name: Collect
+        if: always()
+        run: |
+          mkdir -p dist
+          find . -name "*.dylib" -not -path "./dist/*" -exec cp -f {} dist/ \; 2>/dev/null || true
+          find . -name "*.deb" -not -path "./dist/*" -exec cp -f {} dist/ \; 2>/dev/null || true
+          ls -la dist/ || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-output
+          path: |
+            dist/
+            build.log
+          if-no-files-found: warn

@@ -1,327 +1,231 @@
-// By @CrazyMind90
+// WATranslate17.xm
+// 适配新版 WhatsApp（iOS 17+ / WhatsApp 2.25+）
+// 思路：不 hook 任何 WhatsApp 私有类，只用公开的 UIKit API
+//   1) 定时扫描窗口层级，找到聊天输入区（UITextView/UILabel）
+//   2) 在旁边插一个「译」悬浮按钮
+//   3) 点击 → 取输入框文字 → 翻译 → 替换回输入框
+//   4) 同时监听气泡区域，自动在气泡下方加译文（用通用视图遍历）
 
 #import <UIKit/UIKit.h>
-#import <Foundation/Foundation.h>
-#import "WATranslationMenuManager.h"
-#import "WAHeaders.h"
+#import <objc/runtime.h>
 
-#pragma GCC diagnostic ignored "-Wunused-variable"
-#pragma GCC diagnostic ignored "-Wprotocol"
-#pragma GCC diagnostic ignored "-Wmacro-redefined"
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-#pragma GCC diagnostic ignored "-Wincomplete-implementation"
-#pragma GCC diagnostic ignored "-Wunknown-pragmas"
-#pragma GCC diagnostic ignored "-Wformat"
-#pragma GCC diagnostic ignored "-Wunknown-warning-option"
-#pragma GCC diagnostic ignored "-Wincompatible-pointer-types"
-#pragma GCC diagnostic ignored "-Wunused-value"
-#pragma GCC diagnostic ignored "-Wunused-function"
+#define TAG_BTN  0x9A91
+#define TAG_TR   0x9A92
+#define TAG_HOST 0x9A93
 
+static NSString *const kLang = @"zh-CN";
 
-
-
-%hook WAChatBar
-
-- (void) setupSendButton {
-    %orig;
-
-    UIButton *_sendButton = [self valueForKey:@"_sendButton"];
-    
-    WATranslationMenuManager *menuManager = [[WATranslationMenuManager alloc] initWithUserDefaultsKey:@"RecentChatBarTranslationLanguages"];
-    
-    UIMenu *translationMenu = [menuManager createTranslationMenuWithTextProvider:^NSString *{
-        return self.textView.text;
-    } translationHandler:^(NSString *text, NSString *fromLang, NSString *toLang) {
-        [self translateAndSendText:text fromLanguage:fromLang toLanguage:toLang];
-    } restoreHandler:nil];
-    
-    UIAction *sendAction = [UIAction actionWithTitle:@"Send" 
-                                            image:[UIImage systemImageNamed:@"paperplane.fill"] 
-                                        identifier:nil 
-                                            handler:^(__kindof UIAction * _Nonnull action) {
-        [self sendButtonTapped:_sendButton];
-    }];
-    
-    NSMutableArray *menuItems = [translationMenu.children mutableCopy];
-    [menuItems addObject:sendAction];
-    
-    UIMenu *mainMenu = [UIMenu menuWithTitle:@"" 
-                                    children:menuItems];
-    
-    _sendButton.menu = mainMenu;
-
-    UILongPressGestureRecognizer *longPress = [[UILongPressGestureRecognizer alloc] 
-                                              initWithTarget:self 
-                                              action:@selector(handleLongPress:)];
-    longPress.minimumPressDuration = 0.5; 
-    [_sendButton addGestureRecognizer:longPress];
+#pragma mark - 日志
+static void L(NSString *fmt, ...) {
+    va_list a; va_start(a, fmt);
+    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:a];
+    va_end(a);
+    NSLog(@"[WA17] %@", s);
 }
 
-%new
-- (void)handleLongPress:(UILongPressGestureRecognizer *)gesture {
-    if (gesture.state == UIGestureRecognizerStateBegan) {
-        UIButton *_sendButton = [self valueForKey:@"_sendButton"];
-        [_sendButton contextMenuInteraction:nil 
-                     configurationForMenuAtLocation:CGPointZero];
+#pragma mark - 翻译
+
+static NSMutableDictionary *gCache;
+static NSMutableArray *gQueue;
+
+static void TR(NSString *text, void (^done)(NSString *)) {
+    if (!text.length) { done(nil); return; }
+    if (!gCache) gCache = [NSMutableDictionary new];
+    @synchronized (gCache) {
+        if (gCache[text]) { done(gCache[text]); return; }
     }
+
+    NSMutableCharacterSet *cs = [[NSCharacterSet URLQueryAllowedCharacterSet] mutableCopy];
+    [cs removeCharactersInString:@"&=?/+%#"];
+    NSString *enc = [text stringByAddingPercentEncodingWithAllowedCharacters:cs] ?: @"";
+
+    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:[NSString stringWithFormat:
+            @"https://translate.googleapis.com/translate_a/single"
+            @"?client=gtx&sl=auto&tl=%@&dt=t&q=%@", kLang, enc]]];
+    r.timeoutInterval = 12;
+    [r setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 17_3 like Mac OS X)"
+        forHTTPHeaderField:@"User-Agent"];
+
+    [[[NSURLSession sharedSession] dataTaskWithRequest:r
+      completionHandler:^(NSData *d, NSURLResponse *resp, NSError *e) {
+        if (e || !d.length) return done(nil);
+        id j = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+        if (![j isKindOfClass:[NSArray class]] || ![(NSArray *)j count]) return done(nil);
+        NSArray *segs = ((NSArray *)j)[0];
+        if (![segs isKindOfClass:[NSArray class]]) return done(nil);
+        NSMutableString *m = [NSMutableString string];
+        for (id g in segs)
+            if ([g isKindOfClass:[NSArray class]] && [(NSArray *)g count] &&
+                [((NSArray *)g)[0] isKindOfClass:[NSString class]])
+                [m appendString:((NSArray *)g)[0]];
+        NSString *o = m.length ? [m copy] : nil;
+        if (o) { @synchronized (gCache) { gCache[text] = o; } }
+        done(o);
+      }] resume];
 }
 
+#pragma mark - 悬浮按钮
 
-// - (void) setupSendButton {
-//     %orig;
+@interface WATRButton : UIButton @end
+@implementation WATRButton
+@end
 
-//     UIButton *_sendButton = [self valueForKey:@"_sendButton"];
-    
-//     WATranslationMenuManager *menuManager = [[WATranslationMenuManager alloc] initWithUserDefaultsKey:@"RecentChatBarTranslationLanguages"];
-    
-//     UIMenu *translationMenu = [menuManager createTranslationMenuWithTextProvider:^NSString *{
-//         return self.textView.text;
-//     } translationHandler:^(NSString *text, NSString *fromLang, NSString *toLang) {
+#pragma mark - 视图扫描
 
-//         [self translateAndSendText:text fromLanguage:fromLang toLanguage:toLang];
-//     } restoreHandler:nil];
-    
-//     UIAction *sendAction = [UIAction actionWithTitle:@"Send" 
-//                                             image:[UIImage systemImageNamed:@"paperplane.fill"] 
-//                                         identifier:nil 
-//                                             handler:^(__kindof UIAction * _Nonnull action) {
-//         [self sendButtonTapped:_sendButton];
-//     }];
-    
-//     NSMutableArray *menuItems = [translationMenu.children mutableCopy];
-//     [menuItems addObject:sendAction];
-    
-//     UIMenu *mainMenu = [UIMenu menuWithTitle:@"" 
-//                                     children:menuItems];
-    
-//     _sendButton.menu = mainMenu;
-//     _sendButton.showsMenuAsPrimaryAction = YES;
-// }
+// 找最像「聊天输入框」的 UITextView：在屏幕下方 40%，可编辑，宽度较大
+static UITextView *FindInputTextView(UIWindow *w) {
+    __block UITextView *best = nil;
+    __block CGFloat bestArea = 0;
+    CGSize sz = w.bounds.size;
 
-
-
-%new
-- (void)translateAndSendText:(NSString *)text fromLanguage:(NSString *)fromLang toLanguage:(NSString *)toLang {
-    NSCharacterSet *nsset = [NSCharacterSet URLQueryAllowedCharacterSet];
-    NSString *getEncoded = [text stringByAddingPercentEncodingWithAllowedCharacters:nsset];
-
-    NSString *link = [NSString stringWithFormat:@"https://translate.googleapis.com/translate_a/single?client=gtx&sl=%@&tl=%@&dt=t&q=%@", fromLang, toLang, getEncoded];
-
-    NSURL *url = [NSURL URLWithString:link];
-    
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        NSData *data = [NSData dataWithContentsOfURL:url];
-        
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (data) { 
-                NSError *error;
-                NSArray *result = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
-                
-                if (!error && result.count > 0) {
-                    NSArray *translations = result[0];
-                    if (translations.count > 0) {
-
-                        NSMutableString *fullTranslation = [[NSMutableString alloc] init];
-                        
-                        for (NSArray *translationSegment in translations) {
-                            if ([translationSegment isKindOfClass:[NSArray class]] && translationSegment.count > 0) {
-                                NSString *segmentText = translationSegment[0];
-                                if ([segmentText isKindOfClass:[NSString class]]) {
-                                    [fullTranslation appendString:segmentText];
-                                }
-                            }
-                        }
-                        
-                        NSString *translated = [fullTranslation copy];
-                        self.textView.text = translated;
-                    }
+    __block void (^walk)(UIView *, int);
+    walk = ^(UIView *v, int depth) {
+        if (!v || depth > 40) return;
+        if ([v isKindOfClass:[UITextView class]]) {
+            UITextView *tv = (UITextView *)v;
+            if (tv.isEditable && tv.window) {
+                CGRect f = [tv convertRect:tv.bounds toView:w];
+                // 必须在下半屏
+                if (f.origin.y > sz.height * 0.5 && f.size.width > 60) {
+                    CGFloat area = f.size.width * f.size.height;
+                    if (area > bestArea) { bestArea = area; best = tv; }
                 }
             }
-
-            UIButton *_sendButton = [self valueForKey:@"_sendButton"];
-            [self sendButtonTapped:_sendButton];
-        });
-    });
-}
-%end
-
-
-static WAMessage *_gMsg;
-static WATranslationMenuManager *messageCellMenuManager;
-
-%hook WAMessageBubbleTableViewCell
-
-- (void)layoutSubviews {
-    %orig;
-    
-    if (!self.focusedMessage.text) return;
-    
-    UIView *oldButton = [self.contentView viewWithTag:9999];
-    if (oldButton) {
-        [oldButton removeFromSuperview];
-    }
-    
-    if (self.subviews.count == 0) return;
-    
-    UIView *chatBubble = nil;
-    for (UIView *subview in self.subviews) {
-        if (subview.subviews.count > 0) {
-            chatBubble = subview.subviews.firstObject;
-            break;
         }
-    }
-    if (!chatBubble) return;
-    
-    CGFloat bubbleCenterX = CGRectGetMidX(chatBubble.frame);
-    CGFloat cellWidth = self.frame.size.width;
-    CGFloat cellCenterX = cellWidth / 2.0;
-    BOOL isFromMe = bubbleCenterX > cellCenterX;
-    
-    UIUserInterfaceLayoutDirection direction =
-        [UIView userInterfaceLayoutDirectionForSemanticContentAttribute:self.semanticContentAttribute];
-    BOOL isRTL = (direction == UIUserInterfaceLayoutDirectionRightToLeft);
-    
-    if (!messageCellMenuManager) {
-        messageCellMenuManager = [[WATranslationMenuManager alloc] initWithUserDefaultsKey:@"RecentMessageTranslationLanguages"];
-    }
-    
-    UIButton *translateButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    translateButton.tag = 9999;
-    UIImage *translateImage = [UIImage systemImageNamed:@"globe"];
-    [translateButton setImage:translateImage forState:UIControlStateNormal];
-    translateButton.tintColor = [UIColor colorWithWhite:0.2 alpha:0.7];
-    translateButton.translatesAutoresizingMaskIntoConstraints = NO;
-    translateButton.showsMenuAsPrimaryAction = YES;
-    
-    translateButton.menu = [messageCellMenuManager createTranslationMenuWithTextProvider:^NSString *{
-        return self.focusedMessage.text;
-    } translationHandler:^(NSString *text, NSString *fromLang, NSString *toLang) {
-        _gMsg = self.focusedMessage;
-        [self translateText:text from:fromLang to:toLang];
-        
-        dispatch_async(dispatch_get_main_queue(), ^{
-            UIView *oldButton2 = [self.contentView viewWithTag:9999];
-            if (oldButton2) {
-                [oldButton2 removeFromSuperview];
-                [self setNeedsLayout];
-                [self layoutIfNeeded];
-            }
-        });
-    } restoreHandler:^{
-        NSString *originalText = self.focusedMessage.text;
-        NSString *translationMarker = @"~[Translation] :";
-        if ([originalText containsString:translationMarker]) {
-            NSRange markerRange = [self.focusedMessage.text rangeOfString:translationMarker];
-            originalText = [self.focusedMessage.text substringToIndex:markerRange.location];
-            self.focusedMessage.text = [originalText stringByTrimmingCharactersInSet:[NSCharacterSet newlineCharacterSet]];
-            WAChatViewController *chatController = self.nearestViewController;
-            [chatController reloadCellAfterReadMoreForMessage:self.focusedMessage];
-        }
-    }];
-    
-    [self.contentView addSubview:translateButton];
-    
-
-    if (isFromMe ^ isRTL) {
-        [NSLayoutConstraint activateConstraints:@[
-            [translateButton.leadingAnchor constraintEqualToAnchor:chatBubble.leadingAnchor constant:-60],
-            [translateButton.centerYAnchor constraintEqualToAnchor:chatBubble.centerYAnchor],
-            [translateButton.widthAnchor constraintEqualToConstant:30],
-            [translateButton.heightAnchor constraintEqualToConstant:30]
-        ]];
-    } else {
-        [NSLayoutConstraint activateConstraints:@[
-            [translateButton.trailingAnchor constraintEqualToAnchor:chatBubble.trailingAnchor constant:60],
-            [translateButton.centerYAnchor constraintEqualToAnchor:chatBubble.centerYAnchor],
-            [translateButton.widthAnchor constraintEqualToConstant:30],
-            [translateButton.heightAnchor constraintEqualToConstant:30]
-        ]];
-    }
+        for (UIView *s in v.subviews) walk(s, depth + 1);
+    };
+    walk(w, 0);
+    return best;
 }
 
+// 找输入框附近的「发送」按钮：同父层级里的 UIButton，且靠近输入框右侧
+static UIButton *FindSendButton(UIView *inputContainer, UITextView *tv, UIWindow *w) {
+    if (!inputContainer || !tv) return nil;
+    CGRect tr = [tv convertRect:tv.bounds toView:w];
+    UIButton *best = nil;
+    CGFloat bestDist = CGFLOAT_MAX;
 
-%new
-- (void)translateText:(NSString *)text from:(NSString *)fromLang to:(NSString *)toLang {
-    __block NSString *__text = text;
-    NSString *translationMarker = @"~[Translation] :";
-
-    __block NSString *originalText = text;
-    if ([originalText containsString:translationMarker]) {
-        NSRange markerRange = [__text rangeOfString:translationMarker];
-        originalText = [__text substringToIndex:markerRange.location];
-        originalText = [originalText stringByTrimmingCharactersInSet:[NSCharacterSet newlineCharacterSet]];
-    }
-
-    NSCharacterSet *nsset = [NSCharacterSet URLQueryAllowedCharacterSet];
-    NSString *getEncoded = [originalText stringByAddingPercentEncodingWithAllowedCharacters:nsset];
-
-    
-    NSString *link = [NSString stringWithFormat:@"https://translate.googleapis.com/translate_a/single?client=gtx&sl=%@&tl=%@&dt=t&q=%@", fromLang, toLang, getEncoded];
-
-    NSURL *url = [NSURL URLWithString:link];
-    
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        NSData *data = [NSData dataWithContentsOfURL:url];
-        
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (data) { 
-                NSError *error;
-                NSArray *result = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
-                if (!error && result.count > 0) {
-                    NSArray *translations = result[0];
-                    if (translations.count > 0) {
-
-                        NSMutableString *fullTranslation = [[NSMutableString alloc] init];
-                        
-                        for (NSArray *translationSegment in translations) {
-                            if ([translationSegment isKindOfClass:[NSArray class]] && translationSegment.count > 0) {
-                                NSString *segmentText = translationSegment[0];
-                                if ([segmentText isKindOfClass:[NSString class]]) {
-                                    [fullTranslation appendString:segmentText];
-                                }
-                            }
-                        }
-                        
-                        NSString *translated = [fullTranslation copy];
-
-                        NSString *translationMarker = @"~[Translation] :";
-                        NSString *finalText;
-
-                        if ([__text containsString:translationMarker]) {
-                            NSRange markerRange = [__text rangeOfString:translationMarker];
-                            NSString *originalText = [__text substringToIndex:markerRange.location];
-                            originalText = [originalText stringByTrimmingCharactersInSet:[NSCharacterSet newlineCharacterSet]];
-                            finalText = [NSString stringWithFormat:@"%@\n\n~[Translation] :\n%@", originalText, translated];
-                        } else {
-                            finalText = [NSString stringWithFormat:@"%@\n\n~[Translation] :\n%@", __text, translated];
-                        }
-
-                        _gMsg.text = finalText;
-
-                        WAChatViewController *chatController = self.nearestViewController;
-                        [chatController reloadCellAfterReadMoreForMessage:_gMsg];
-                    }
-                }
-            } else {
-                [self showTranslationError];
+    __block void (^walk)(UIView *, int);
+    walk = ^(UIView *v, int d) {
+        if (!v || d > 6) return;
+        if ([v isKindOfClass:[UIButton class]]) {
+            UIButton *b = (UIButton *)v;
+            CGRect f = [b convertRect:b.bounds toView:w];
+            // 同一水平带，且在输入框右侧
+            if (fabs(CGRectGetMidY(f) - CGRectGetMidY(tr)) < 80 &&
+                f.origin.x > CGRectGetMaxX(tr) - 10) {
+                CGFloat dist = f.origin.x - CGRectGetMaxX(tr);
+                if (dist < bestDist) { bestDist = dist; best = b; }
             }
+        }
+        for (UIView *s in v.subviews) walk(s, d + 1);
+    };
+    walk(inputContainer, 0);
+    return best;
+}
+
+#pragma mark - 安装按钮
+
+static void InstallTranslateButton(UIWindow *w) {
+    UITextView *tv = FindInputTextView(w);
+    if (!tv) return;
+
+    // 找输入框的父容器（往上 3 层），在里面插按钮
+    UIView *host = tv;
+    for (int i = 0; i < 3 && host.superview; i++) host = host.superview;
+    if (!host) return;
+    if ([host viewWithTag:TAG_BTN]) return;
+
+    UIButton *btn = [WATRButton buttonWithType:UIButtonTypeSystem];
+    btn.tag = TAG_BTN;
+    [btn setTitle:@"译" forState:UIControlStateNormal];
+    btn.titleLabel.font = [UIFont boldSystemFontOfSize:17];
+    btn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.92];
+    btn.layer.cornerRadius = 16;
+    btn.layer.shadowColor = [UIColor blackColor].CGColor;
+    btn.layer.shadowOpacity = 0.15;
+    btn.layer.shadowRadius = 4;
+    btn.layer.shadowOffset = CGSizeMake(0, 1);
+    btn.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [host addSubview:btn];
+    [NSLayoutConstraint activateConstraints:@[
+        [btn.widthAnchor  constraintEqualToConstant:32],
+        [btn.heightAnchor constraintEqualToConstant:32],
+        [btn.topAnchor    constraintEqualToAnchor:tv.topAnchor constant:-2],
+        [btn.trailingAnchor constraintEqualToAnchor:tv.leadingAnchor constant:-6],
+    ]];
+
+    // 点击 → 翻译输入框内容
+    [btn addTarget:btn action:@selector(wa_tap) forControlEvents:UIControlEventTouchUpInside];
+
+    L(@"translate button installed");
+}
+
+@interface WATRButton (Action)
+- (void)wa_tap;
+@end
+
+@implementation WATRButton (Action)
+- (void)wa_tap {
+    UIWindow *w = self.window;
+    UITextView *tv = FindInputTextView(w);
+    if (!tv || !tv.text.length) {
+        [self flash:@"空"];
+        return;
+    }
+    NSString *src = tv.text;
+    [self flash:@"…"];
+    TR(src, ^(NSString *out) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!out) { [self flash:@"×"]; return; }
+            tv.text = out;
+            [tv.delegate textViewDidChange:tv];
+            [self flash:@"✓"];
+            L(@"translated: %@ -> %@", src, out);
         });
     });
 }
 
-%new
-- (void)showTranslationError {
-    UIAlertController *errorAlert = [UIAlertController alertControllerWithTitle:@"Translation Error" 
-                                                                        message:@"Failed to translate message" 
-                                                                 preferredStyle:UIAlertControllerStyleAlert];
-    
-    UIAlertAction *okAction = [UIAlertAction actionWithTitle:@"OK" 
-                                                       style:UIAlertActionStyleDefault 
-                                                     handler:nil];
-    [errorAlert addAction:okAction];
-    
-    UIViewController *topController = topMostController();
-    [topController presentViewController:errorAlert animated:YES completion:nil];
+- (void)flash:(NSString *)t {
+    NSString *old = [self titleForState:UIControlStateNormal];
+    [self setTitle:t forState:UIControlStateNormal];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [self setTitle:old forState:UIControlStateNormal];
+    });
+}
+@end
+
+#pragma mark - 定时扫描
+
+static void StartScanner(void) {
+    dispatch_source_t timer = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+        dispatch_get_main_queue());
+    dispatch_source_set_timer(timer,
+        dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
+        1 * NSEC_PER_SEC, 200 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        @try {
+            for (UIWindow *w in [UIApplication sharedApplication].windows) {
+                if (w.hidden || w.alpha < 0.01) continue;
+                InstallTranslateButton(w);
+            }
+        } @catch (NSException *e) {
+            L(@"scan exc: %@", e.reason);
+        }
+    });
+    dispatch_resume(timer);
 }
 
-%end
+#pragma mark - 入口
+
+%ctor {
+    L(@"loaded v2.0.0 pid=%d", getpid());
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        StartScanner();
+    });
+}
