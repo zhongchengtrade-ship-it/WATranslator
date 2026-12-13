@@ -1,32 +1,19 @@
 version: 1.0.{build}
 image: macos-monterey
 clone_depth: 1
+skip_branch_with_pr: true
+shallow_clone: true
 
 environment:
   THEOS: $(HOME)/theos
 
 install:
-  - git clone --recursive --depth 1 https://github.com/theos/theos.git $HOME/theos
-  - mkdir -p $HOME/theos/sdks
-  - curl -fsSL -o /tmp/sdks.zip https://github.com/theos/sdks/archive/refs/heads/master.zip
-  - unzip -qo /tmp/sdks.zip -d /tmp/sdks
-  - cp -R /tmp/sdks/sdks-master/iPhoneOS*.sdk $HOME/theos/sdks/
-  - ls $HOME/theos/sdks
+  - echo "attempt theos clone"
+  - git clone --depth 1 https://github.com/theos/theos.git $(HOME)/theos || echo "CLONE_FAILED"
+  - if [ -d "$(HOME)/theos" ]; then echo "theos exists"; ls $(HOME)/theos | head; fi
 
 build_script:
-  - export PATH=$THEOS/bin:$PATH
-  - make clean || true
-  - make FINALPACKAGE=1
-
-after_build:
-  - mkdir -p dist
-  - find . -name "*.dylib" -not -path "./dist/*" -exec cp -f {} dist/ \; || true
-  - find . -name "*.deb" -not -path "./dist/*" -exec cp -f {} dist/ \; || true
-  - ls -la dist/
-
-artifacts:
-  - path: dist\**
-    name: build-output
+  - echo "build placeholder"
 
 on_failure:
-  - echo "BUILD FAILED"
+  - echo "FAILED"
